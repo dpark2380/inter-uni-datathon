@@ -1,21 +1,72 @@
-## graphify
+# Inter-Uni Datathon 2026 - Master Strategy & Project Architecture
 
-This project has a knowledge graph at graphify-out/ with god nodes, community structure, and cross-file relationships.
+## 🎯 Primary Objective & Metric
+- **Target**: `default` (1 = default, 0 = no default).
+- **Evaluation Metric**: **Binary Log Loss** evaluated on hidden 6,000-sample test set.
+- **Key Directive**: Log Loss heavily penalizes overconfident tail errors. Every model and ensemble must maintain strict probability calibration and bounded prediction confidence.
 
-Rules:
-- For codebase questions, first run `graphify query "<question>"` when graphify-out/graph.json exists. Use `graphify path "<A>" "<B>"` for relationships and `graphify explain "<concept>"` for focused concepts. These return a scoped subgraph, usually much smaller than GRAPH_REPORT.md or raw grep output.
-- If graphify-out/wiki/index.md exists, use it for broad navigation instead of raw source browsing.
-- Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
-- After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).
+---
 
-## superpowers vs. ponytail
+## 🏆 The Master Modeling Strategy
 
-Both `ponytail` and `superpowers` are active in this project (project-scoped plugins). They pull in opposite directions — ponytail is YAGNI/minimal-process, superpowers wants brainstorm → spec → plan → TDD → subagent-driven execution for everything.
+### 1. Unified 5-Fold Stratified Out-of-Fold (OOF) Architecture
+- **No Holdout Set**: We strictly preserve all 24,000 training records. A single holdout set sacrifices training sample size and introduces high evaluation variance.
+- **Row-Aligned OOF Ensembling**: All base models evaluate on the identical Stratified 5-Fold split (`SEED=0`). Out-of-fold prediction vectors (`oof_<model>.npy`) line up row-for-row, allowing leakage-free Level-2 meta-learning.
 
-Rule for this project: **ponytail wins for datathon work.** This is a time-boxed datathon — EDA, sentiment/theme extraction scripts, and one-off analysis notebooks should stay in ponytail's lazy/minimal mode, not go through superpowers' full methodology. Only reach for superpowers' heavier skills (TDD, subagent-driven-development, formal planning) if we build something reusable/production-like that other parts of the project will depend on (e.g. a shared data-loading or scoring pipeline used across multiple notebooks).
+### 2. Multi-Model Tier Hierarchy
+- **Tier 1 (Core Workhorses)**:
+  - **LightGBM**: Shallow regularized trees (`max_depth=4`, `num_leaves=12`, `reg_lambda=30.0`), early stopping on AUC, multi-seed averaging.
+  - **CatBoost**: Oblivious symmetric trees (`depth=5`, `l2_leaf_reg=15`), native categorical target handling, low-overfitting.
+  - **XGBoost**: Histogram tree method (`max_depth=4`, `subsample=0.8`, `colsample_bytree=0.6`, `reg_lambda=25.0`).
+- **Tier 2 (Structural & Temporal Decorrelation)**:
+  - **PyTorch Temporal Dual-Branch Integration**: 1D Temporal CNN + GRU on the 6-month chronological sequence $[t_6 \rightarrow t_5 \dots \rightarrow t_1]$ fused with static credit capacity embeddings. Provides non-tree representation diversity.
+  - **Calibrated Random Forest**: Isotonically calibrated forest (300 trees, `min_samples_leaf=50`).
+- **Tier 3 (Meta-Ensemble)**:
+  - **Level-2 Log-Odds Stacking**: $L_2$-regularized Logistic Regression meta-learner on out-of-fold log-odds $\text{logit}(p)$.
+  - **Constrained SLSQP Blending**: Optimal probability blending with bounded clipping ($[\epsilon, 1-\epsilon]$).
 
-## api-and-interface-design (deferred)
+### 3. The 100% Full-Dataset Refit + Multi-Seed Averaging Rule
+- To maximize test set performance, top models (LightGBM, CatBoost, XGBoost) are:
+  1. Evaluated via 5-fold CV to record unbiased OOF arrays.
+  2. Refit on **100% of all 24,000 training records** across multiple random seeds at the optimal iteration count.
+  3. Blended 50/50 between the fold ensemble and full-refit models to achieve maximum variance reduction ($\approx 1/\sqrt{N}$).
 
-Not relevant yet — the project is notebook/script-based analysis with no public interface to design. Don't apply this skill to internal analysis code.
+---
 
-Trigger it later only if the deliverable grows a live component with a real interface, e.g. a small API serving sentiment predictions to a dashboard, or a module boundary other people's code calls into. Until then, this stays deferred per ponytail (no interface contracts for code nobody else calls).
+## 📁 Repository Organization Rules
+- `src/common.py`: The single source of truth for data loading, data cleaning, 64+ engineered features, CV splitting, and persistence.
+- `src/tracker.py`: Auto-logs OOF metrics, training times, hyperparameters, and regenerates `LEADERBOARD.md`.
+- `src/visualise.py`: Automated generator of diagnostic figures (`.output/figures/`).
+- `models/`: Self-contained model training scripts:
+  - `models/lgbm.py`, `models/cb.py`, `models/xgb.py`
+  - `models/torch_integrate.py`
+  - `models/rf.py`, `models/baseline.py`
+  - `models/blend.py`, `models/stack.py`
+  - `models/interrogate.py` (Demographic fairness, counterfactuals, stress tests)
+- `kaggle_pipeline.py`: Standalone zero-dependency script for fast GPU execution on Kaggle.
+- `main.py`: Top-level CLI orchestrator (`python main.py --help`).
+
+---
+
+## 🛠️ Execution Playbook
+```bash
+# Display live leaderboard
+python main.py --leaderboard
+
+# Train models
+python main.py --model lgbm
+python main.py --model cb
+python main.py --model xgb
+python main.py --model torch_integrate
+
+# Optimize Ensembles
+python main.py --blend
+python main.py --stack
+
+# Run Research Interrogations & Diagnostics
+python main.py --interrogate
+python main.py --visualize
+
+# Run full end-to-end pipeline
+python main.py --all
+```

@@ -1,7 +1,20 @@
+[project]
+name = "inter-uni-datathon"
+version = "0.1.0"
+description = "Default-probability prediction models for the Inter-Uni Datathon"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "lightgbm>=4.7.0",
+    "matplotlib>=3.10.0",
+    "numpy>=2.0.0",
+    "pandas>=2.2.0",
+    "scikit-learn>=1.5.0",
+    "scipy>=1.14.0",
+    "seaborn>=0.13.0",
+]
+
 [dependency-groups]
 dev = [
     "ipykernel>=7.3.0",
-    "lightgbm>=4.7.0",
-    "pandas>=3.0.5",
-    "scikit-learn>=1.9.0",
 ]

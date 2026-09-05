@@ -1,2 +1,29 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Jupyter notebooks
+.ipynb_checkpoints/
+*/.ipynb_checkpoints/*
+
+# Model outputs & predictions
+.output/
+*.npy
+rf_predictions.csv
+catboost_info/
+
+# IDE and OS
+.DS_Store
+.idea/
+.vscode/
 .claude/settings.local.json
-.output
