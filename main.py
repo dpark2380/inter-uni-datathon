@@ -1,71 +1,163 @@
-"""Fit the calibrated forest on all of train, write test predictions.
+"""Main CLI runner for Inter-Uni Datathon models, ensembling, and diagnostics.
 
-LEAF is set from the sweep in rf_test.py. Change it if your sweep picked
-a different value.
+Usage:
+    python main.py --model lgbm         # Train LightGBM model
+    python main.py --model nn           # Train MLP Neural Network
+    python main.py --model rf           # Train Calibrated Random Forest
+    python main.py --model baseline     # Train Logistic Regression baseline
+    python main.py --model integrate    # Train Dual-Branch Integration model
+    python main.py --model cb           # Train CatBoost model (--gpu for Kaggle)
+    python main.py --model xgb          # Train XGBoost model (--gpu for Kaggle)
+    python main.py --stack              # Train Stacked Meta-Learner on log-odds
+    python main.py --blend              # Optimize linear blend weights
+    python main.py --interrogate        # Run research interrogation & fairness suite
+    python main.py --visualize          # Generate all diagnostic publication figures
+    python main.py --leaderboard        # Display current model leaderboard
+    python main.py --all                # Train all models and produce final ensemble
 """
 
-import pandas as pd
-from sklearn.model_selection import StratifiedKFold, cross_val_score
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.calibration import CalibratedClassifierCV
-from sklearn.linear_model import LogisticRegression
-from sklearn.preprocessing import StandardScaler
-from sklearn.pipeline import make_pipeline
+import argparse
+import sys
+from pathlib import Path
 
-ID = "client_id"
-TARGET = "default"
-PAY = ["PAY_0", "PAY_2", "PAY_3", "PAY_4", "PAY_5", "PAY_6"]
-STATE = {-2: "no_use", -1: "paid_full", 0: "revolving"}
-LEAF = 100
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from models import baseline, blend, cb, integrate, interrogate, lgbm, nn, rf, stack, xgb
+from src import visualize
+from src.tracker import load_registry, update_leaderboard_md
 
 
-def features(df):
-    status = df[PAY].apply(
-        lambda s: s.map(STATE).fillna("late_" + s.clip(upper=4).astype(int).astype(str))
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Inter-Uni Datathon Default-Probability Prediction Runner",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    late = df[PAY].clip(lower=0)
-    seq = pd.DataFrame(index=df.index)
-    seq["max_late"] = late.max(axis=1)
-    seq["n_late"] = (late > 0).sum(axis=1)
-    seq["mean_late"] = late.mean(axis=1)
-    seq["trend"] = late["PAY_0"] - late["PAY_6"]
-    seq["ever_paid_full"] = (df[PAY] == -1).any(axis=1).astype(int)
-    seq["never_used"] = (df[PAY] == -2).all(axis=1).astype(int)
-    return pd.concat([pd.get_dummies(status, drop_first=True), seq], axis=1)
+    parser.add_argument(
+        "--model",
+        choices=["lgbm", "nn", "rf", "baseline", "integrate", "cb", "xgb", "all"],
+        help="Train a specific model or all base models",
+    )
+    parser.add_argument(
+        "--gpu",
+        action="store_true",
+        help="Enable GPU acceleration (for Kaggle CatBoost / XGBoost)",
+    )
+    parser.add_argument(
+        "--blend",
+        action="store_true",
+        help="Optimize ensemble weights and write .output/predictions_blend.csv",
+    )
+    parser.add_argument(
+        "--stack",
+        action="store_true",
+        help="Fit stacking meta-learner on out-of-fold log-odds (.output/predictions_stack.csv)",
+    )
+    parser.add_argument(
+        "--interrogate",
+        action="store_true",
+        help="Run research interrogation suite (demographic fairness, counterfactuals, stress tests)",
+    )
+    parser.add_argument(
+        "--visualize",
+        action="store_true",
+        help="Generate all diagnostic figures in .output/figures/",
+    )
+    parser.add_argument(
+        "--leaderboard",
+        action="store_true",
+        help="Print the current model leaderboard",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Run the complete training pipeline, ensembling, and visualization",
+    )
+    return parser.parse_args()
 
 
-train = pd.read_csv("datasets/train.csv", index_col=ID, dtype={ID: str})
-test = pd.read_csv("datasets/test.csv", index_col=ID, dtype={ID: str})
+def display_leaderboard():
+    registry = load_registry()
+    if not registry:
+        print("No models recorded in leaderboard yet.")
+        return
+    update_leaderboard_md(registry)
+    print("\n" + "=" * 80)
+    print("🏆 CURRENT DATATHON LEADERBOARD (Ranked by 5-Fold Log Loss)")
+    print("=" * 80)
+    sorted_models = sorted(
+        registry.values(),
+        key=lambda x: (x.get("log_loss", 999.0), -x.get("auc", 0.0)),
+    )
+    for rank, m in enumerate(sorted_models, 1):
+        loss = m.get("log_loss", 0.0)
+        auc = m.get("auc", 0.0)
+        t = m.get("training_time_sec", 0.0)
+        t_str = f"{t:.1f}s" if t < 60 else f"{t / 60:.1f}m"
+        print(f"#{rank:<2} {m['name']:<22} | Log Loss: {loss:.5f} | AUC: {auc:.5f} | Time: {t_str:<6} | {m.get('notes', '')}")
+    print("=" * 80 + "\n")
 
-X = features(train)
-y = train[TARGET]
-X_test = features(test).reindex(columns=X.columns, fill_value=0)
 
-rf = CalibratedClassifierCV(
-    RandomForestClassifier(
-        n_estimators=500,
-        min_samples_leaf=LEAF,
-        max_features="sqrt",
-        random_state=0,
-        n_jobs=-1,
-    ),
-    method="isotonic",
-    cv=5,
-)
-logit = make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000))
+def main():
+    args = parse_args()
 
-# The only honest comparison available. test.csv has no labels.
-cv = StratifiedKFold(5, shuffle=True, random_state=0)
-for name, m in [("logistic", logit), ("rf calibrated", rf)]:
-    s = -cross_val_score(m, X, y, cv=cv, scoring="neg_log_loss").mean()
-    print(f"{name:<16} cv log loss  {s:.5f}")
+    # If no flags provided, default to showing help and leaderboard
+    if not any([args.model, args.gpu, args.blend, args.stack, args.interrogate, args.visualize, args.leaderboard, args.all]):
+        print("No arguments provided. Displaying leaderboard...")
+        display_leaderboard()
+        print("Run `python main.py --help` to view all available commands.")
+        return
 
-rf.fit(X, y)
-preds = pd.Series(rf.predict_proba(X_test)[:, 1], index=test.index, name="prob_default")
+    if args.leaderboard:
+        display_leaderboard()
+        return
 
-assert len(preds) == len(test), "row count changed"
-print(f"\nbase rate {y.mean():.4f}, mean predicted {preds.mean():.4f}")
-print(f"distinct predicted values {preds.nunique()}")
-print(preds.head().to_string())
+    if args.interrogate:
+        interrogate.run()
 
-preds.to_csv("rf_predictions.csv")
+    if args.visualize:
+        visualize.generate_all()
+
+    if args.all or args.model == "all":
+        print("\n=== [1/6] Training LightGBM ===")
+        lgbm.run()
+        print("\n=== [2/6] Training CatBoost ===")
+        cb.run(use_gpu=args.gpu)
+        print("\n=== [3/6] Training XGBoost ===")
+        xgb.run(use_gpu=args.gpu)
+        print("\n=== [4/6] Training Random Forest ===")
+        rf.run()
+        print("\n=== [5/6] Training Dual-Branch Integration Model ===")
+        integrate.run()
+        print("\n=== [6/6] Fitting Stacked Meta-Learner & Blending ===")
+        stack.run()
+        blend.run()
+        visualize.generate_all()
+        display_leaderboard()
+        return
+
+    if args.model == "lgbm":
+        lgbm.run()
+    elif args.model == "nn":
+        nn.run()
+    elif args.model == "rf":
+        rf.run()
+    elif args.model == "baseline":
+        baseline.run()
+    elif args.model == "integrate":
+        integrate.run()
+    elif args.model == "cb":
+        cb.run(use_gpu=args.gpu)
+    elif args.model == "xgb":
+        xgb.run(use_gpu=args.gpu)
+
+    if args.stack:
+        stack.run()
+
+    if args.blend:
+        blend.run()
+
+
+if __name__ == "__main__":
+    main()
